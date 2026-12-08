@@ -108,20 +108,46 @@ class ChatRequest(BaseModel):
 def process_image_and_predict(image_bytes: bytes) -> tuple[str, float]:
     try:
         try:
-            image = Image.open(io.BytesIO(image_bytes)).convert('RGB')
+            image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid image file.")
 
-        image     = image.resize((224, 224), Image.LANCZOS)
-        img_array = np.array(image, dtype=np.float32) / 255.0
+        image = image.resize((224, 224), Image.LANCZOS)
+
+        # Model expects [0, 255] raw float32 values (do NOT divide by 255.0)
+        img_array = np.asarray(image, dtype=np.float32)
         img_array = np.expand_dims(img_array, axis=0)
 
-        interpreter.set_tensor(input_details[0]['index'], img_array)
+        input_dtype = input_details[0]["dtype"]
+        if input_dtype == np.uint8:
+            img_array = np.clip(img_array, 0, 255).astype(np.uint8)
+        else:
+            img_array = img_array.astype(input_dtype)
+
+        interpreter.set_tensor(input_details[0]["index"], img_array)
         interpreter.invoke()
 
-        output_data   = interpreter.get_tensor(output_details[0]['index'])
-        predicted_idx = int(np.argmax(output_data[0]))
-        confidence    = float(np.max(output_data[0])) * 100.0
+        output_data = interpreter.get_tensor(output_details[0]["index"])[0].astype(np.float32)
+
+        # Convert logits to probabilities if needed
+        if np.min(output_data) < 0.0 or np.max(output_data) > 1.0 or not np.isclose(np.sum(output_data), 1.0, atol=1e-2):
+            exp_scores = np.exp(output_data - np.max(output_data))
+            probs = exp_scores / np.sum(exp_scores)
+        else:
+            probs = output_data
+
+        top3_idx = np.argsort(probs)[::-1][:3]
+        log.info(
+            "Top-3: "
+            + ", ".join(
+                f"{int(i)}:{CLASS_NAMES[int(i)]} ({probs[int(i)] * 100:.1f}%)"
+                for i in top3_idx
+                if int(i) < len(CLASS_NAMES)
+            )
+        )
+
+        predicted_idx = int(top3_idx[0])
+        confidence = float(probs[predicted_idx]) * 100.0
 
         if predicted_idx >= len(CLASS_NAMES):
             raise HTTPException(status_code=500, detail=f"Invalid index: {predicted_idx}")
@@ -138,7 +164,7 @@ def process_image_and_predict(image_bytes: bytes) -> tuple[str, float]:
 def determine_risk_level(disease_name: str) -> str:
     if "Healthy" in disease_name:
         return "Low"
-    if any(kw in disease_name for kw in ["Blight","Rust","Rot","Virus","Mold","Spot","Mildew","Greening","Esca"]):
+    if any(kw in disease_name for kw in ["Blight", "Rust", "Rot", "Virus", "Mold", "Spot", "Mildew", "Greening", "Esca"]):
         return "High"
     return "Medium"
 
@@ -213,5 +239,4 @@ async def ask_agronomist(chat_data: ChatRequest):
         response = get_agronomist_response(chat_data.disease_name, chat_data.user_query)
         return {"status": "success", "bot_response": response}
     except Exception as e:
-        # 503 ki jagah 200 return karo with error detail
         return {"status": "error", "bot_response": f"EXACT ERROR: {str(e)}"}
